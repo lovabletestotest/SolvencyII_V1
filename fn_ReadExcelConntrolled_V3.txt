@@ -1,0 +1,122 @@
+let
+fn_ReadExcelControlled_V3 = (
+    FolderPath as text,
+    SourceName as text,
+    WorksheetName as text,
+    RangeText as nullable text,
+    ExcludeCols as nullable text,     // e.g. "C18;D18"
+    DoPivot as nullable text,         // "Ja"/"Nein"
+    DoGrouping as nullable text,      // (ignored for Excel)
+    GroupingColumns as nullable text, // (ignored for Excel)
+    ExtractISIN as nullable text      // "Ja"/"Nein"
+) as table =>
+let
+    // --- load without auto headers so B18:D18 matches Excel rows ---
+    Files   = Folder.Files(FolderPath),
+    Match   = Table.SelectRows(Files, each Text.Contains([Name], SourceName) and Text.Lower([Extension]) = ".xlsx"),
+    WithWB  = Table.AddColumn(Match, "WB", each Excel.Workbook([Content], false), type table),
+    WithWB2 = Table.TransformColumns(WithWB, {"WB", (t)=> Table.AddColumn(t, "SourceFile", each _[Name], type text)}),
+    WB      = if Table.RowCount(WithWB2)>0 then Table.Combine(WithWB2[WB]) else #table({},{}),
+    Sheet   = if WorksheetName=null or WorksheetName="" then Table.SelectRows(WB, each [Kind]="Sheet")
+              else Table.SelectRows(WB, each [Kind]="Sheet" and [Item]=WorksheetName),
+
+    // --- helpers ---
+    ColLetterToNumber = (colText as text) as number =>
+        List.Accumulate(Text.ToList(Text.Upper(colText)), 0,
+            (state, ch) => state * 26 + (Character.ToNumber(ch) - Character.ToNumber("A") + 1)),
+    IsUpperLetter = (ch as text) as logical =>
+        let c = Character.ToNumber(Text.Upper(ch)) in c >= Character.ToNumber("A") and c <= Character.ToNumber("Z"),
+    IsAlphaNum = (ch as text) as logical =>
+        let n = Character.ToNumber(ch),
+            isDigit  = (n >= Character.ToNumber("0") and n <= Character.ToNumber("9")),
+            isLetter = (Character.ToNumber(Text.Upper(ch)) >= Character.ToNumber("A") and Character.ToNumber(Text.Upper(ch)) <= Character.ToNumber("Z"))
+        in isDigit or isLetter,
+    ExtractISINFromName = (fname as text) as nullable text =>
+        let cs = Text.ToList(Text.Upper(fname)),
+            L  = List.Count(cs),
+            M  = if L>=12 then L-12 else 0,
+            hit = List.First(
+                    List.RemoveNulls(
+                      List.Transform({0..M},
+                        (i)=>
+                          let two = Text.Combine(List.Range(cs,i,2)),
+                              ten = List.Range(cs,i+2,10),
+                              ok2 = Text.Length(two)=2 and IsUpperLetter(Text.Start(two,1)) and IsUpperLetter(Text.End(two,1)),
+                              ok10= List.AllTrue(List.Transform(ten, each IsAlphaNum(_)))
+                          in if ok2 and ok10 then Text.Combine(List.Range(cs,i,12)) else null
+                      )
+                    )
+                  , null)
+        in hit,
+
+    // --- params ---
+    RangeTextSafe   = if RangeText=null then "" else RangeText,
+    ExcludeColsSafe = if ExcludeCols=null then "" else ExcludeCols,
+    DoPivotSafe     = if DoPivot=null then "Nein" else DoPivot,
+    ExtractISINSafe = if ExtractISIN=null then "Nein" else ExtractISIN,
+
+    Parts        = if RangeTextSafe<>"" then Text.Split(RangeTextSafe, ":") else {},
+    StartRef     = if List.Count(Parts)>0 then Parts{0} else "A1",
+    EndRef       = if List.Count(Parts)>1 then Parts{1} else StartRef,
+    StartLetters = Text.Select(StartRef, {"A".."Z","a".."z"}),
+    StartRow     = try Number.FromText(Text.Select(StartRef, {"0".."9"})) otherwise 1,
+    StartCol     = ColLetterToNumber(StartLetters),
+    EndLetters   = Text.Select(EndRef, {"A".."Z","a".."z"}),
+    EndCol       = ColLetterToNumber(EndLetters),
+
+    ExclLetters = List.Transform(List.RemoveNulls(List.Transform(Text.Split(ExcludeColsSafe,";"), each Text.Trim(_))), each Text.Select(_,{"A".."Z","a".."z"})),
+    ExclNums    = List.Transform(ExclLetters, each ColLetterToNumber(_)),
+
+    // --- per-sheet process ---
+    PerSheet = Table.AddColumn(Sheet, "DataProcessed",
+      (r as record)=>
+        let
+          Raw      = try r[Data] otherwise #table({},{}),     // Column1..N
+          AllCols  = Table.ColumnNames(Raw),
+          WantNums = List.RemoveItems({StartCol..EndCol}, ExclNums),
+          Want     = List.Transform(WantNums, each "Column"&Text.From(_)),
+          Sel      = Table.SelectColumns(Raw, Want, MissingField.Ignore),
+
+          // header row is the first row of the range
+          AtHeader  = Table.Skip(Sel, StartRow-1),
+          HeaderRec = if Table.RowCount(AtHeader)>0 then AtHeader{0} else null,
+          Headers   = if HeaderRec<>null then List.Transform(Table.ColumnNames(Sel), each Record.FieldOrDefault(HeaderRec, _)) else {},
+          Renamed   = if HeaderRec<>null
+                      then Table.RenameColumns(Table.Skip(AtHeader,1), List.Zip({Table.ColumnNames(Sel), Headers}), MissingField.Ignore)
+                      else AtHeader,
+
+          // add ISIN if requested
+          FileName  = try r[SourceFile] otherwise SourceName,
+          WithISIN  = if Text.Upper(ExtractISINSafe)="JA"
+                      then Table.AddColumn(Renamed, "ISIN_" & (if WorksheetName=null then "" else WorksheetName), each ExtractISINFromName(FileName), type text)
+                      else Renamed,
+
+          // pivot (robust)
+          Final =
+            if Text.Upper(DoPivotSafe)="JA" and Table.ColumnCount(WithISIN)>=2 then
+              let
+                Cols      = Table.ColumnNames(WithISIN),
+                KeyCol    = Cols{0},
+                ValCol    = Cols{1},
+
+                // clean key: replace nulls and cast to text
+                KeyFixed  = Table.ReplaceValue(WithISIN, null, "NULL", Replacer.ReplaceValue, {KeyCol}),
+                KeyText   = Table.TransformColumns(KeyFixed, {{KeyCol, each Text.From(_), type text}}),
+
+                // if duplicate keys exist, keep the last non-null value
+                // (Table.Pivot aggregation function will be List.Last)
+                Keys      = List.Distinct(List.RemoveNulls(Table.Column(KeyText, KeyCol))),
+                Pivoted   = Table.Pivot(KeyText, Keys, KeyCol, ValCol, List.Last)
+              in
+                Pivoted
+            else
+              WithISIN
+        in
+          Final
+    ),
+
+    Out = if Table.RowCount(PerSheet)>0 then Table.Combine(PerSheet[DataProcessed]) else #table({}, {})
+in
+    Out
+in
+fn_ReadExcelControlled_V3

@@ -1,0 +1,75 @@
+let
+fn_ReadCSVControlled_V2 = (
+    FolderPath as text,
+    SourceName as text,
+    Culture as nullable text,
+    DoGrouping as nullable text,      // "Ja"/"Nein"
+    GroupingColumns as nullable text  // "A;B;C" or "A,B,C"
+) as table =>
+let
+    Cult = if Culture=null or Culture="" then "en-US" else Culture,
+
+    Files = Folder.Files(FolderPath),
+    Hit   = Table.SelectRows(Files, each Text.Contains([Name], SourceName) and Text.Lower([Extension]) = ".csv"),
+
+    AddTable =
+      Table.AddColumn(Hit, "Data",
+        each
+          let
+            Raw       = Csv.Document([Content],[Delimiter=",", Encoding=65001, QuoteStyle=QuoteStyle.None]),
+            WithHdr   = Table.PromoteHeaders(Raw, [PromoteAllScalars=true])
+          in  WithHdr,
+        type table
+      ),
+
+    Combined = if Table.RowCount(AddTable)>0 then Table.Combine(AddTable[Data]) else #table({},{}),
+
+    DoGroup  = Text.Upper(if DoGrouping=null then "Nein" else DoGrouping),
+    GroupColsRaw =
+      if GroupingColumns=null then {}
+      else List.RemoveNulls(List.Transform(Text.Split(Text.Replace(GroupingColumns, ",", ";"), ";"), each Text.Trim(_))),
+    GroupCols = List.Select(GroupColsRaw, each List.Contains(Table.ColumnNames(Combined), _)),
+
+    Result =
+      if DoGroup="JA" and List.Count(GroupCols)>0 then
+        let
+          // helper: try convert each value to number (Culture aware)
+          ToNum = (x as any) as nullable number =>
+            if x=null then null
+            else
+              let t = Value.Type(x) in
+              if t = type number then Number.From(x)
+              else (try Number.FromText(Text.From(x), Cult) otherwise null),
+
+          Cols = Table.ColumnNames(Combined),
+          NonKeys = List.RemoveItems(Cols, GroupCols),
+
+          Aggs =
+            List.Transform(
+              NonKeys,
+              (c)=>
+                let
+                  colValues = Table.Column(Combined, c),
+                  // decide if mostly numeric (>=80% of first 50 non-null)
+                  sample     = List.FirstN(List.RemoveNulls(colValues), 50),
+                  conv       = List.Transform(sample, each ToNum(_)),
+                  cnt        = List.Count(sample),
+                  numOk      = List.Count(List.RemoveNulls(conv)),
+                  mostlyNum  = (cnt>0 and numOk >= Number.RoundUp(cnt*0.8))
+                in
+                  if mostlyNum
+                  then {c, each List.Sum(List.RemoveNulls(List.Transform(Table.Column(_, c), each ToNum(_)))), type number}
+                  else {c, each List.Last(List.RemoveNulls(Table.Column(_, c))), Value.Type(colValues{0}?)}
+            ),
+
+          Grouped = if List.Count(Aggs)>0
+                    then Table.Group(Combined, GroupCols, Aggs)
+                    else Table.Distinct(Table.SelectColumns(Combined, GroupCols))
+        in
+          Grouped
+      else
+        Combined
+in
+    Result
+in
+fn_ReadCSVControlled_V2

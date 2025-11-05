@@ -1,0 +1,10 @@
+let
+    Quelle = Source,
+    Gepuffert = Table.Buffer(Quelle),
+    Gefiltert = Table.SelectRows(Gepuffert, each [Name] = "CheckExcel.xlsx"),
+    EntfernteSpalten = Table.RemoveColumns(Gefiltert, {"Name", "Extension", "Date accessed", "Date modified", "Date created", "Attributes", "Folder Path"}),
+    MitExcel = Table.AddColumn(EntfernteSpalten, "Excel", each Excel.Workbook([Content], true)),
+    ErweiterteExcel = Table.ExpandTableColumn(MitExcel, "Excel", {"Name", "Data"}, {"Name", "Data"}),
+    Ergebnis = Table.RemoveColumns(ErweiterteExcel, {"Content"})
+in
+    Ergebnis

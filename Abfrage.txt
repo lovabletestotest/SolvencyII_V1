@@ -1,0 +1,16 @@
+let
+    Source = Excel.Workbook(File.Contents(CheckExcelPfad), null, true),
+    QP = Source{[Item="QueryParameters_Sheet",Kind="Sheet"]}[Data],
+    Headered = Table.PromoteHeaders(QP, [PromoteAllScalars=true]),
+
+    FolderPath = Ordnerpfad,
+
+    AddResult3 = Table.AddColumn(Headered, "Result3",
+        each if Text.Lower([Type]) = ".xlsx"
+            then fn_ReadExcelControlled_V3(FolderPath, [SourceTable], [WorksheetName], [RangeText], [ExcludeCols], [DoPivot], [DoGrouping], [GroupingColumns], [ExtractISIN])
+            else if Text.Lower([Type]) = ".csv"
+            then fn_ReadCSVControlled_V2(FolderPath, [SourceTable], [Culture])
+            else #table({},{})
+    )
+in
+    AddResult3
